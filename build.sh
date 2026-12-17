@@ -43,6 +43,98 @@ if [ "${DEBUG:-false}" = "true" ]; then
     set -x
 fi
 
+# ----------------------------------------------------------
+# Step events (Event / Status / Reason / Message table)
+# Each stage is recorded as an event. A stage is marked
+# Successful when the next stage starts (or the script ends
+# cleanly) and Failed if the script exits while it is active.
+# ----------------------------------------------------------
+
+BP_EVENTS=()
+BP_CUR_EVENT=""
+BP_CUR_REASON=""
+BP_CUR_MESSAGE=""
+BP_LAST_ERROR=""
+BP_EVENTS_DONE="false"
+
+# Remember the last error message so a failed event can show it.
+eval "$(declare -f logErrorMessage | sed '1s/^logErrorMessage/__bp_orig_logErrorMessage/')"
+logErrorMessage() {
+    BP_LAST_ERROR="$*"
+    __bp_orig_logErrorMessage "$@"
+}
+
+bpRecordEvent() {
+    # $1=event $2=status $3=reason $4=message
+    BP_EVENTS+=("$1|$2|$3|$4")
+}
+
+bpFinishStage() {
+    if [ -n "${BP_CUR_EVENT}" ]; then
+        bpRecordEvent "${BP_CUR_EVENT}" "Successful" "${BP_CUR_REASON}" "${BP_CUR_MESSAGE}"
+        BP_CUR_EVENT=""
+    fi
+}
+
+# Usage: bpStage "EVENT NAME" "Success reason" "Success message"
+bpStage() {
+    bpFinishStage
+    BP_CUR_EVENT="$1"
+    BP_CUR_REASON="$2"
+    BP_CUR_MESSAGE="$3"
+}
+
+# add_event comes from BP-BASE-SHELL-STEPS/functions.sh. If the bundled
+# copy is older and lacks it, use an identical fallback so the
+# "All Events" panel is still fed: <ACTIVITY_SUB_TASK_CODE>_output.json
+# under /bp/execution_dir/<EXECUTION_TASK_ID>/ as {"events": {...}}.
+if ! declare -F add_event >/dev/null 2>&1; then
+    add_event() {
+        local out_dir="/bp/execution_dir/${EXECUTION_TASK_ID}"
+        local file="${out_dir}/${ACTIVITY_SUB_TASK_CODE}_output.json"
+        mkdir -p "${out_dir}"
+        [ -f "${file}" ] || echo '{"events": {}}' > "${file}"
+        jq --arg event "$1" --arg status "$2" --arg reason "$3" --arg message "$4" \
+            '.events[$event] = {status: $status, reason: $reason, message: $message}' \
+            "${file}" > "${file}.tmp" && mv "${file}.tmp" "${file}"
+    }
+fi
+
+# Publish every recorded event to the panel. Silent; never fails the step.
+bpPublishEvents() {
+    [ -n "${EXECUTION_TASK_ID:-}" ] && [ -n "${ACTIVITY_SUB_TASK_CODE:-}" ] || return 0
+    command -v jq >/dev/null 2>&1 || return 0
+    local ev name status reason message
+    for ev in "${BP_EVENTS[@]}"; do
+        IFS='|' read -r name status reason message <<< "${ev}"
+        add_event "${name}" "${status}" "${reason}" "${message}" >/dev/null 2>&1 || true
+    done
+}
+
+bpEventsOnExit() {
+    local rc=$?
+    set +e +u +E
+    trap - ERR
+
+    if [ "${BP_EVENTS_DONE}" = "true" ]; then
+        return 0
+    fi
+    BP_EVENTS_DONE="true"
+
+    if [ "${rc}" -eq 0 ]; then
+        bpFinishStage
+    elif [ -n "${BP_CUR_EVENT}" ]; then
+        local failed_reason="${BP_CUR_EVENT// /_}_FAILED"
+        bpRecordEvent "${BP_CUR_EVENT}" "Failed" "${failed_reason^^}" \
+            "${BP_LAST_ERROR:-Stage failed with exit code ${rc}}"
+        BP_CUR_EVENT=""
+    fi
+
+    bpPublishEvents
+}
+
+trap bpEventsOnExit EXIT
+
 trap 'rc=$?; logErrorMessage "Execution failed at line ${LINENO}. Exit code: ${rc}"; exit "$rc"' ERR
 
 # ----------------------------------------------------------
@@ -87,6 +179,7 @@ logInfoMessage "Terraform configured path: ${TF_CODE_LOCATION}"
 # Validate workspace
 # ----------------------------------------------------------
 
+bpStage "WORKSPACE VALIDATION" "Workspace Found" "BuildPiper workspace is available: ${WORKSPACE_DIR}"
 logInfoMessage "Checking BuildPiper workspace..."
 
 if [ ! -d "${WORKSPACE_DIR}" ]; then
@@ -100,6 +193,7 @@ logInfoMessage "BuildPiper workspace found."
 # Resolve Terraform directory
 # ----------------------------------------------------------
 
+bpStage "TERRAFORM DIRECTORY" "Directory Found" "Terraform code found at ${TF_CODE_LOCATION:-<empty>}"
 if [ -z "${TF_CODE_LOCATION}" ]; then
     logErrorMessage "TF_CODE_LOCATION is empty."
     exit 1
@@ -143,6 +237,7 @@ ACTIVE_ACCOUNT="Not applicable"
 
 if [ "${CLOUD_PROVIDER}" = "gcp" ]; then
 
+    bpStage "GCP AUTHENTICATION" "Credentials Validated" "GCP credentials validated and configured"
     logInfoMessage "=========================================="
     logInfoMessage "GCP Authentication Verification"
     logInfoMessage "=========================================="
@@ -260,6 +355,7 @@ fi
 # Terraform installation
 # ----------------------------------------------------------
 
+bpStage "TERRAFORM INSTALLATION" "Terraform Available" "Terraform CLI is installed"
 if ! command -v terraform >/dev/null 2>&1; then
     logErrorMessage "Terraform is not installed."
     exit 1
@@ -272,6 +368,7 @@ terraform version
 # Terraform variables
 # ----------------------------------------------------------
 
+bpStage "TERRAFORM VARIABLES" "Variables Resolved" "tfvars file: ${TFVARS_FILE_LOCATION}"
 TFVARS_ARGS=()
 
 if [[ "${TFVARS_FILE_LOCATION}" = /* ]]; then
@@ -296,11 +393,14 @@ logInfoMessage "=========================================="
 logInfoMessage "Terraform Initialization"
 logInfoMessage "=========================================="
 
+bpStage "TERRAFORM INIT" "Init Successful" "Terraform initialized successfully"
 terraform init -input=false
 
 # ----------------------------------------------------------
 # Terraform validation and execution
 # ----------------------------------------------------------
+
+bpStage "TERRAFORM ${INSTRUCTION^^}" "${INSTRUCTION^} Successful" "Terraform ${INSTRUCTION} completed successfully"
 
 case "${INSTRUCTION}" in
 
