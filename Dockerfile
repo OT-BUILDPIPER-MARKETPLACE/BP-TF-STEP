@@ -6,7 +6,6 @@ WORKDIR /home/buildpiper
 # Install common dependencies and AWS CLI
 RUN apk --no-cache add \
     bash \
-    aws-cli \
     jq \
     gettext \
     libintl \
