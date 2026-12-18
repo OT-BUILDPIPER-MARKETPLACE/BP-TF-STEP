@@ -16,7 +16,8 @@ FUNCTION_DIR="/opt/buildpiper/shell-functions"
 for FILE in \
     "${FUNCTION_DIR}/functions.sh" \
     "${FUNCTION_DIR}/log-functions.sh" \
-    "${FUNCTION_DIR}/str-functions.sh"
+    "${FUNCTION_DIR}/str-functions.sh" \
+    "${FUNCTION_DIR}/events.sh"
 do
     if [ -f "$FILE" ]; then
         source "$FILE"
@@ -44,151 +45,29 @@ if [ "${DEBUG:-false}" = "true" ]; then
 fi
 
 # ----------------------------------------------------------
-# Step events (Event / Status / Reason / Message table)
-# Each stage is recorded as an event. A stage is marked
-# Successful when the next stage starts (or the script ends
-# cleanly) and Failed if the script exits while it is active.
+# Step events (BuildPiper "All Events" panel)
+# Common helper: BP-BASE-SHELL-STEPS/events.sh
+#   events_stage "NAME" "success reason" "success message"
+# A stage turns Successful when the next one starts or the script
+# ends cleanly, and Failed if the script exits while it is active.
 # ----------------------------------------------------------
 
-BP_EVENTS=()
-BP_CUR_EVENT=""
-BP_CUR_REASON=""
-BP_CUR_MESSAGE=""
-BP_LAST_ERROR=""
-BP_EVENTS_DONE="false"
+# events.sh is loaded with the other shell functions above.
+# Keep the step working even if it is missing from the image.
+if ! declare -F events_init >/dev/null 2>&1; then
+    logInfoMessage "[EVENTS] ${FUNCTION_DIR}/events.sh not found. Events will not be published."
+    events_init() { :; }
+    events_stage() { :; }
+    events_add() { :; }
+    events_finish() { :; }
+    events_fail() { :; }
+    events_publish() { :; }
+fi
 
-# Remember the last error message so a failed event can show it.
-eval "$(declare -f logErrorMessage | sed '1s/^logErrorMessage/__bp_orig_logErrorMessage/')"
-logErrorMessage() {
-    BP_LAST_ERROR="$*"
-    __bp_orig_logErrorMessage "$@"
-}
-
-bpRecordEvent() {
-    # $1=event $2=status $3=reason $4=message
-    BP_EVENTS+=("$(printf '%s\t%s\t%s\t%s' "${1//$'\t'/ }" "${2//$'\t'/ }" "${3//$'\t'/ }" "${4//$'\t'/ }")")
-}
-
-bpFinishStage() {
-    if [ -n "${BP_CUR_EVENT}" ]; then
-        bpRecordEvent "${BP_CUR_EVENT}" "Successful" "${BP_CUR_REASON}" "${BP_CUR_MESSAGE}"
-        BP_CUR_EVENT=""
-        bpPublishEvents || true
-    fi
-}
-
-# Usage: bpStage "EVENT NAME" "Success reason" "Success message"
-bpStage() {
-    bpFinishStage
-    BP_CUR_EVENT="$1"
-    BP_CUR_REASON="$2"
-    BP_CUR_MESSAGE="$3"
-}
-
-# Events feed the BuildPiper "All Events" panel through
-#   /bp/execution_dir/<EXECUTION_TASK_ID>/<ACTIVITY_SUB_TASK_CODE>_output.json
-# as {"events": {"NAME": {"status","reason","message"}}}.
-#
-# Same approach as the CBOM step (cbom_events.py): events are emitted as
-# tab separated lines  NAME <TAB> STATUS <TAB> REASON <TAB> MESSAGE  and
-# each line is passed to add_event. BuildPiper provides GLOBAL_TASK_ID,
-# so it is used when EXECUTION_TASK_ID is not set.
-EXECUTION_TASK_ID="${EXECUTION_TASK_ID:-${GLOBAL_TASK_ID:-}}"
-export EXECUTION_TASK_ID
 ACTIVITY_SUB_TASK_CODE="${ACTIVITY_SUB_TASK_CODE:-TF_OPERATION_GCP}"
 export ACTIVITY_SUB_TASK_CODE
 
-# Emit all recorded events as tab separated lines.
-bpEmitEvents() {
-    local ev
-    for ev in "${BP_EVENTS[@]}"; do
-        printf '%s\n' "${ev}"
-    done
-}
-
-# Fallback writer used when BuildPiper's add_event (or jq) is unavailable.
-bpAddEventPython() {
-    local out_dir="/bp/execution_dir/${EXECUTION_TASK_ID}"
-    local out_file="${out_dir}/${ACTIVITY_SUB_TASK_CODE}_output.json"
-    mkdir -p "${out_dir}" || return 1
-    python3 -c '
-import json, os, sys
-path, name, status, reason, message = sys.argv[1:6]
-data = {"events": {}}
-if os.path.isfile(path):
-    try:
-        with open(path) as f:
-            data = json.load(f)
-    except Exception:
-        data = {"events": {}}
-if not isinstance(data.get("events"), dict):
-    data["events"] = {}
-data["events"][name] = {"status": status, "reason": reason, "message": message}
-with open(path, "w") as f:
-    json.dump(data, f, indent=2)
-' "${out_file}" "$1" "$2" "$3" "$4"
-}
-
-# Add one event with the best available writer.
-bpAddEvent() {
-    if declare -F add_event >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
-        add_event "$1" "$2" "$3" "$4" || bpAddEventPython "$1" "$2" "$3" "$4"
-    elif command -v python3 >/dev/null 2>&1; then
-        bpAddEventPython "$1" "$2" "$3" "$4"
-    else
-        return 1
-    fi
-}
-
-# Publish all recorded events. $1 = "verbose" to log the outcome.
-bpPublishEvents() {
-    local verbose="${1:-}"
-
-    if [ -z "${EXECUTION_TASK_ID}" ] || [ -z "${ACTIVITY_SUB_TASK_CODE}" ]; then
-        [ -n "${verbose}" ] && logErrorMessage "[EVENTS] EXECUTION_TASK_ID / GLOBAL_TASK_ID or ACTIVITY_SUB_TASK_CODE is not set. Events cannot be published."
-        return 0
-    fi
-
-    local name status reason message failed=0
-    while IFS=$'\t' read -r name status reason message; do
-        [ -n "${name}" ] || continue
-        bpAddEvent "${name}" "${status}" "${reason}" "${message}" >/dev/null 2>&1 || failed=1
-    done < <(bpEmitEvents)
-
-    if [ -n "${verbose}" ]; then
-        if [ "${failed}" -eq 0 ]; then
-            logInfoMessage "[EVENTS] ${#BP_EVENTS[@]} event(s) written to /bp/execution_dir/${EXECUTION_TASK_ID}/${ACTIVITY_SUB_TASK_CODE}_output.json"
-            ls -l "/bp/execution_dir/${EXECUTION_TASK_ID}/" 2>&1 | while IFS= read -r l; do logInfoMessage "[EVENTS] ${l}"; done
-        else
-            logErrorMessage "[EVENTS] Failed to write one or more events under /bp/execution_dir/${EXECUTION_TASK_ID}/"
-        fi
-    fi
-    return 0
-}
-
-bpEventsOnExit() {
-    local rc=$?
-    set +e +u +E
-    trap - ERR
-
-    if [ "${BP_EVENTS_DONE}" = "true" ]; then
-        return 0
-    fi
-    BP_EVENTS_DONE="true"
-
-    if [ "${rc}" -eq 0 ]; then
-        bpFinishStage
-    elif [ -n "${BP_CUR_EVENT}" ]; then
-        local failed_reason="${BP_CUR_EVENT// /_}_FAILED"
-        bpRecordEvent "${BP_CUR_EVENT}" "Failed" "${failed_reason^^}" \
-            "${BP_LAST_ERROR:-Stage failed with exit code ${rc}}"
-        BP_CUR_EVENT=""
-    fi
-
-    bpPublishEvents verbose
-}
-
-trap bpEventsOnExit EXIT
+events_init
 
 trap 'rc=$?; logErrorMessage "Execution failed at line ${LINENO}. Exit code: ${rc}"; exit "$rc"' ERR
 
@@ -219,7 +98,7 @@ GCP_CREDENTIALS_FILE="${GOOGLE_APPLICATION_CREDENTIALS:-${GCP_CONFIG_DIR}/applic
 # Container information
 # ----------------------------------------------------------
 
-BP_SCRIPT_VERSION="events-v4"
+BP_SCRIPT_VERSION="events-v5-common-lib"
 logInfoMessage "=========================================="
 logInfoMessage "BuildPiper Terraform Execution"
 logInfoMessage "Script version: ${BP_SCRIPT_VERSION}"
@@ -231,13 +110,12 @@ logInfoMessage "Terraform workspace: ${WORKSPACE_DIR}"
 logInfoMessage "GCloud configuration: ${GCP_CONFIG_DIR}"
 logInfoMessage "Terraform instruction: ${INSTRUCTION}"
 logInfoMessage "Terraform configured path: ${TF_CODE_LOCATION}"
-logInfoMessage "[EVENTS] task id: ${EXECUTION_TASK_ID:-<not set>}, step code: ${ACTIVITY_SUB_TASK_CODE:-<not set>}, add_event: $(declare -F add_event >/dev/null 2>&1 && echo yes || echo no), jq: $(command -v jq >/dev/null 2>&1 && echo yes || echo no), python3: $(command -v python3 >/dev/null 2>&1 && echo yes || echo no)"
 
 # ----------------------------------------------------------
 # Validate workspace
 # ----------------------------------------------------------
 
-bpStage "WORKSPACE VALIDATION" "Workspace Found" "BuildPiper workspace is available: ${WORKSPACE_DIR}"
+events_stage "WORKSPACE VALIDATION" "Workspace Found" "BuildPiper workspace is available: ${WORKSPACE_DIR}"
 logInfoMessage "Checking BuildPiper workspace..."
 
 if [ ! -d "${WORKSPACE_DIR}" ]; then
@@ -251,7 +129,7 @@ logInfoMessage "BuildPiper workspace found."
 # Resolve Terraform directory
 # ----------------------------------------------------------
 
-bpStage "TERRAFORM DIRECTORY" "Directory Found" "Terraform code found at ${TF_CODE_LOCATION:-<empty>}"
+events_stage "TERRAFORM DIRECTORY" "Directory Found" "Terraform code found at ${TF_CODE_LOCATION:-<empty>}"
 if [ -z "${TF_CODE_LOCATION}" ]; then
     logErrorMessage "TF_CODE_LOCATION is empty."
     exit 1
@@ -295,7 +173,7 @@ ACTIVE_ACCOUNT="Not applicable"
 
 if [ "${CLOUD_PROVIDER}" = "gcp" ]; then
 
-    bpStage "GCP AUTHENTICATION" "Credentials Validated" "GCP credentials validated and configured"
+    events_stage "GCP AUTHENTICATION" "Credentials Validated" "GCP credentials validated and configured"
     logInfoMessage "=========================================="
     logInfoMessage "GCP Authentication Verification"
     logInfoMessage "=========================================="
@@ -413,7 +291,7 @@ fi
 # Terraform installation
 # ----------------------------------------------------------
 
-bpStage "TERRAFORM INSTALLATION" "Terraform Available" "Terraform CLI is installed"
+events_stage "TERRAFORM INSTALLATION" "Terraform Available" "Terraform CLI is installed"
 if ! command -v terraform >/dev/null 2>&1; then
     logErrorMessage "Terraform is not installed."
     exit 1
@@ -426,7 +304,7 @@ terraform version
 # Terraform variables
 # ----------------------------------------------------------
 
-bpStage "TERRAFORM VARIABLES" "Variables Resolved" "tfvars file: ${TFVARS_FILE_LOCATION}"
+events_stage "TERRAFORM VARIABLES" "Variables Resolved" "tfvars file: ${TFVARS_FILE_LOCATION}"
 TFVARS_ARGS=()
 
 if [[ "${TFVARS_FILE_LOCATION}" = /* ]]; then
@@ -451,14 +329,14 @@ logInfoMessage "=========================================="
 logInfoMessage "Terraform Initialization"
 logInfoMessage "=========================================="
 
-bpStage "TERRAFORM INIT" "Init Successful" "Terraform initialized successfully"
+events_stage "TERRAFORM INIT" "Init Successful" "Terraform initialized successfully"
 terraform init -input=false
 
 # ----------------------------------------------------------
 # Terraform validation and execution
 # ----------------------------------------------------------
 
-bpStage "TERRAFORM ${INSTRUCTION^^}" "${INSTRUCTION^} Successful" "Terraform ${INSTRUCTION} completed successfully"
+events_stage "TERRAFORM ${INSTRUCTION^^}" "${INSTRUCTION^} Successful" "Terraform ${INSTRUCTION} completed successfully"
 
 case "${INSTRUCTION}" in
 
