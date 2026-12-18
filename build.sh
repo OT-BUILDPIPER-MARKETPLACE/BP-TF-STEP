@@ -66,13 +66,14 @@ logErrorMessage() {
 
 bpRecordEvent() {
     # $1=event $2=status $3=reason $4=message
-    BP_EVENTS+=("$1|$2|$3|$4")
+    BP_EVENTS+=("$(printf '%s\t%s\t%s\t%s' "${1//$'\t'/ }" "${2//$'\t'/ }" "${3//$'\t'/ }" "${4//$'\t'/ }")")
 }
 
 bpFinishStage() {
     if [ -n "${BP_CUR_EVENT}" ]; then
         bpRecordEvent "${BP_CUR_EVENT}" "Successful" "${BP_CUR_REASON}" "${BP_CUR_MESSAGE}"
         BP_CUR_EVENT=""
+        bpPublishEvents || true
     fi
 }
 
@@ -84,31 +85,85 @@ bpStage() {
     BP_CUR_MESSAGE="$3"
 }
 
-# add_event comes from BP-BASE-SHELL-STEPS/functions.sh. If the bundled
-# copy is older and lacks it, use an identical fallback so the
-# "All Events" panel is still fed: <ACTIVITY_SUB_TASK_CODE>_output.json
-# under /bp/execution_dir/<EXECUTION_TASK_ID>/ as {"events": {...}}.
-if ! declare -F add_event >/dev/null 2>&1; then
-    add_event() {
-        local out_dir="/bp/execution_dir/${EXECUTION_TASK_ID}"
-        local file="${out_dir}/${ACTIVITY_SUB_TASK_CODE}_output.json"
-        mkdir -p "${out_dir}"
-        [ -f "${file}" ] || echo '{"events": {}}' > "${file}"
-        jq --arg event "$1" --arg status "$2" --arg reason "$3" --arg message "$4" \
-            '.events[$event] = {status: $status, reason: $reason, message: $message}' \
-            "${file}" > "${file}.tmp" && mv "${file}.tmp" "${file}"
-    }
-fi
+# Events feed the BuildPiper "All Events" panel through
+#   /bp/execution_dir/<EXECUTION_TASK_ID>/<ACTIVITY_SUB_TASK_CODE>_output.json
+# as {"events": {"NAME": {"status","reason","message"}}}.
+#
+# Same approach as the CBOM step (cbom_events.py): events are emitted as
+# tab separated lines  NAME <TAB> STATUS <TAB> REASON <TAB> MESSAGE  and
+# each line is passed to add_event. BuildPiper provides GLOBAL_TASK_ID,
+# so it is used when EXECUTION_TASK_ID is not set.
+EXECUTION_TASK_ID="${EXECUTION_TASK_ID:-${GLOBAL_TASK_ID:-}}"
+export EXECUTION_TASK_ID
+ACTIVITY_SUB_TASK_CODE="${ACTIVITY_SUB_TASK_CODE:-TF_OPERATION_GCP}"
+export ACTIVITY_SUB_TASK_CODE
 
-# Publish every recorded event to the panel. Silent; never fails the step.
-bpPublishEvents() {
-    [ -n "${EXECUTION_TASK_ID:-}" ] && [ -n "${ACTIVITY_SUB_TASK_CODE:-}" ] || return 0
-    command -v jq >/dev/null 2>&1 || return 0
-    local ev name status reason message
+# Emit all recorded events as tab separated lines.
+bpEmitEvents() {
+    local ev
     for ev in "${BP_EVENTS[@]}"; do
-        IFS='|' read -r name status reason message <<< "${ev}"
-        add_event "${name}" "${status}" "${reason}" "${message}" >/dev/null 2>&1 || true
+        printf '%s\n' "${ev}"
     done
+}
+
+# Fallback writer used when BuildPiper's add_event (or jq) is unavailable.
+bpAddEventPython() {
+    local out_dir="/bp/execution_dir/${EXECUTION_TASK_ID}"
+    local out_file="${out_dir}/${ACTIVITY_SUB_TASK_CODE}_output.json"
+    mkdir -p "${out_dir}" || return 1
+    python3 -c '
+import json, os, sys
+path, name, status, reason, message = sys.argv[1:6]
+data = {"events": {}}
+if os.path.isfile(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except Exception:
+        data = {"events": {}}
+if not isinstance(data.get("events"), dict):
+    data["events"] = {}
+data["events"][name] = {"status": status, "reason": reason, "message": message}
+with open(path, "w") as f:
+    json.dump(data, f, indent=2)
+' "${out_file}" "$1" "$2" "$3" "$4"
+}
+
+# Add one event with the best available writer.
+bpAddEvent() {
+    if declare -F add_event >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+        add_event "$1" "$2" "$3" "$4" || bpAddEventPython "$1" "$2" "$3" "$4"
+    elif command -v python3 >/dev/null 2>&1; then
+        bpAddEventPython "$1" "$2" "$3" "$4"
+    else
+        return 1
+    fi
+}
+
+# Publish all recorded events. $1 = "verbose" to log the outcome.
+bpPublishEvents() {
+    local verbose="${1:-}"
+
+    if [ -z "${EXECUTION_TASK_ID}" ] || [ -z "${ACTIVITY_SUB_TASK_CODE}" ]; then
+        [ -n "${verbose}" ] && logErrorMessage "[EVENTS] EXECUTION_TASK_ID / GLOBAL_TASK_ID or ACTIVITY_SUB_TASK_CODE is not set. Events cannot be published."
+        return 0
+    fi
+
+    local name status reason message failed=0
+    while IFS=$'\t' read -r name status reason message; do
+        [ -n "${name}" ] || continue
+        bpAddEvent "${name}" "${status}" "${reason}" "${message}" >/dev/null 2>&1 || failed=1
+    done < <(bpEmitEvents)
+
+    if [ -n "${verbose}" ]; then
+        if [ "${failed}" -eq 0 ]; then
+            logInfoMessage "[EVENTS] ${#BP_EVENTS[@]} event(s) written to /bp/execution_dir/${EXECUTION_TASK_ID}/${ACTIVITY_SUB_TASK_CODE}_output.json"
+            ls -l "/bp/execution_dir/${EXECUTION_TASK_ID}/" 2>&1 | while IFS= read -r l; do logInfoMessage "[EVENTS] ${l}"; done
+        else
+            logErrorMessage "[EVENTS] Failed to write one or more events under /bp/execution_dir/${EXECUTION_TASK_ID}/"
+        fi
+    fi
+    return 0
 }
 
 bpEventsOnExit() {
@@ -130,7 +185,7 @@ bpEventsOnExit() {
         BP_CUR_EVENT=""
     fi
 
-    bpPublishEvents
+    bpPublishEvents verbose
 }
 
 trap bpEventsOnExit EXIT
@@ -164,8 +219,10 @@ GCP_CREDENTIALS_FILE="${GOOGLE_APPLICATION_CREDENTIALS:-${GCP_CONFIG_DIR}/applic
 # Container information
 # ----------------------------------------------------------
 
+BP_SCRIPT_VERSION="events-v4"
 logInfoMessage "=========================================="
 logInfoMessage "BuildPiper Terraform Execution"
+logInfoMessage "Script version: ${BP_SCRIPT_VERSION}"
 logInfoMessage "=========================================="
 
 logInfoMessage "Current user: $(whoami)"
@@ -174,6 +231,7 @@ logInfoMessage "Terraform workspace: ${WORKSPACE_DIR}"
 logInfoMessage "GCloud configuration: ${GCP_CONFIG_DIR}"
 logInfoMessage "Terraform instruction: ${INSTRUCTION}"
 logInfoMessage "Terraform configured path: ${TF_CODE_LOCATION}"
+logInfoMessage "[EVENTS] task id: ${EXECUTION_TASK_ID:-<not set>}, step code: ${ACTIVITY_SUB_TASK_CODE:-<not set>}, add_event: $(declare -F add_event >/dev/null 2>&1 && echo yes || echo no), jq: $(command -v jq >/dev/null 2>&1 && echo yes || echo no), python3: $(command -v python3 >/dev/null 2>&1 && echo yes || echo no)"
 
 # ----------------------------------------------------------
 # Validate workspace
